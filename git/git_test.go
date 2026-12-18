@@ -1036,11 +1036,8 @@ func base64EncodeTestPrivateKey() string {
 	return base64.StdEncoding.EncodeToString([]byte(testKey))
 }
 
-// TestCloneRepoSubmoduleHostAuth verifies that parent repository credentials
-// are forwarded to a submodule only when the submodule resides on the same
-// host as the parent. The submodule server records every request that arrived
-// with an Authorization header.
-func TestCloneRepoSubmoduleHostAuth(t *testing.T) {
+// TestCloneRepoSubmoduleOriginAuth checks the Authorization header sent to submodules.
+func TestCloneRepoSubmoduleOriginAuth(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -1049,25 +1046,24 @@ func TestCloneRepoSubmoduleHostAuth(t *testing.T) {
 	)
 
 	cases := []struct {
-		name          string
-		rewriteSubURL func(string) string
-		wantAuthSeen  bool
+		name         string
+		subURL       func(parent, separate string) string
+		wantAuthSeen bool
 	}{
 		{
-			name:          "SameHostForwardsAuth",
-			rewriteSubURL: func(u string) string { return u },
-			wantAuthSeen:  true,
+			name:         "RelativeURLForwardsAuth",
+			subURL:       func(_, _ string) string { return "./sub" },
+			wantAuthSeen: true,
 		},
 		{
 			name: "CrossHostWithholdsAuth",
-			rewriteSubURL: func(u string) string {
-				// 127.0.0.1 and localhost both resolve to the loopback
-				// interface, so the submodule server is still reachable,
-				// but SameHost compares the hostname strings and reports
-				// a mismatch.
-				return strings.Replace(u, "127.0.0.1", "localhost", 1)
+			subURL: func(parent, _ string) string {
+				return strings.Replace(parent, "127.0.0.1", "localhost", 1) + "/sub"
 			},
-			wantAuthSeen: false,
+		},
+		{
+			name:   "DifferentPortWithholdsAuth",
+			subURL: func(_, separate string) string { return separate },
 		},
 	}
 
@@ -1103,22 +1099,21 @@ func TestCloneRepoSubmoduleHostAuth(t *testing.T) {
 					next.ServeHTTP(w, r)
 				})
 			}
-			subSrv := httptest.NewServer(observer(gittest.NewServer(subFS)))
+			subHandler := observer(gittest.NewServer(subFS))
+			subSrv := httptest.NewServer(subHandler)
 			t.Cleanup(subSrv.Close)
 
-			// Build the parent repository pointing to the submodule. The
-			// .gitmodules URL may be munged to use a different hostname,
-			// which is what the cross-host case exercises.
-			subURLInGitmodules := tc.rewriteSubURL(subSrv.URL)
+			mux := http.NewServeMux()
+			mux.Handle("/sub/", http.StripPrefix("/sub", subHandler))
+			parentSrv := httptest.NewServer(mux)
+			t.Cleanup(parentSrv.Close)
+			subURLInGitmodules := tc.subURL(parentSrv.URL, subSrv.URL)
 			parentFS := memfs.New()
 			_ = gittest.NewRepo(t, parentFS,
 				gittest.Commit(t, "README.md", "parent readme", "parent init"),
 				gittest.CommitSubmodule(t, "submod", subURLInGitmodules, subHash),
 			)
-			parentSrv := httptest.NewServer(
-				mwtest.BasicAuthMW(parentUser, parentPass)(gittest.NewServer(parentFS)),
-			)
-			t.Cleanup(parentSrv.Close)
+			mux.Handle("/", mwtest.BasicAuthMW(parentUser, parentPass)(gittest.NewServer(parentFS)))
 
 			// Clone the parent with credentials and submodule recursion enabled.
 			clientFS := memfs.New()
@@ -1138,7 +1133,7 @@ func TestCloneRepoSubmoduleHostAuth(t *testing.T) {
 			got := authSeen
 			authMu.Unlock()
 			require.Equal(t, tc.wantAuthSeen, got,
-				"submodule server saw Authorization header (cross-host should withhold, same-host should forward)")
+				"unexpected Authorization header presence on submodule requests")
 		})
 	}
 }

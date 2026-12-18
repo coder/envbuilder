@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/go-git/go-git/v5/plumbing/transport"
+	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,9 +49,37 @@ func TestSubmoduleAuthFor(t *testing.T) {
 			submoduleURL: "https://evil.com/exfil.git",
 		},
 		{
-			name:         "scpAndHttpsSameHost",
+			name:         "scpAndHttpsWithholds",
 			parentURL:    "git@github.com:org/parent.git",
 			submoduleURL: "https://github.com/org/sub.git",
+			parentAuth:   parentAuth,
+			wantWarn:     true,
+		},
+		{
+			name:         "httpsToHttpSamePortWithholds",
+			parentURL:    "https://github.com/org/parent.git",
+			submoduleURL: "http://github.com:443/org/sub.git",
+			parentAuth:   &githttp.BasicAuth{Username: "parent"},
+			wantWarn:     true,
+		},
+		{
+			name:         "differentPortWithholds",
+			parentURL:    "https://github.com/org/parent.git",
+			submoduleURL: "https://github.com:8443/org/sub.git",
+			parentAuth:   parentAuth,
+			wantWarn:     true,
+		},
+		{
+			name:         "explicitDefaultPortForwards",
+			parentURL:    "https://github.com/org/parent.git",
+			submoduleURL: "https://GitHub.com:443/org/sub.git",
+			parentAuth:   parentAuth,
+			wantAuth:     parentAuth,
+		},
+		{
+			name:         "scpAndSSHForwards",
+			parentURL:    "git@github.com:org/parent.git",
+			submoduleURL: "ssh://git@github.com:22/org/sub.git",
 			parentAuth:   parentAuth,
 			wantAuth:     parentAuth,
 		},
