@@ -460,10 +460,7 @@ func extractHost(u string) string {
 	return strings.ToLower(ep.Host)
 }
 
-// SameHost checks if two URLs point to the same host.
-// Used to determine if credentials should be forwarded to submodules.
-// The comparison is hostname-only. Port is ignored as a simplification;
-// submodules on the same host at different ports are uncommon.
+// SameHost compares hostnames only, ignoring scheme and port.
 func SameHost(url1, url2 string) bool {
 	host1 := extractHost(url1)
 	host2 := extractHost(url2)
@@ -529,7 +526,7 @@ func ResolveSubmoduleURL(parentURL, submoduleURL string) (string, error) {
 
 	// Credentials embedded in the parent URL must not leak into resolved
 	// submodule URLs. They should flow only through CloneRepoOptions.RepoAuth,
-	// which is gated by SameHost. For ssh:// endpoints the user portion is
+	// which is gated by sameOrigin. For ssh:// endpoints the user portion is
 	// the SSH login name rather than a credential, so it is preserved.
 	parentEP.Password = ""
 	if !strings.EqualFold(parentEP.Protocol, "ssh") {
@@ -669,25 +666,43 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 	return nil
 }
 
-// submoduleAuthFor returns the auth to use when fetching a submodule. It
-// returns parentAuth if the submodule shares the parent's host, and nil
-// otherwise. A warning is logged when parent auth is set but withheld
-// because the hosts differ.
-//
-// The check is host-only and does not compare transport protocols. If
-// the parent uses SSH auth and a submodule on the same host uses HTTPS,
-// the SSH auth is forwarded and go-git rejects it at the transport
-// layer. This is intentional: returning nil here would silently skip
-// auth for a submodule that legitimately needs it under a different
-// protocol.
+func effectivePort(ep *transport.Endpoint) int {
+	if ep.Port != 0 {
+		return ep.Port
+	}
+	switch strings.ToLower(ep.Protocol) {
+	case "http":
+		return 80
+	case "https":
+		return 443
+	case "ssh":
+		return 22
+	case "git":
+		return 9418
+	default:
+		return 0
+	}
+}
+
+func sameOrigin(parentURL, submoduleURL string) bool {
+	parent, err := transport.NewEndpoint(parentURL)
+	if err != nil || parent.Host == "" {
+		return false
+	}
+	sub, err := transport.NewEndpoint(submoduleURL)
+	return err == nil && strings.EqualFold(parent.Protocol, sub.Protocol) &&
+		strings.EqualFold(parent.Host, sub.Host) && effectivePort(parent) == effectivePort(sub)
+}
+
+// submoduleAuthFor forwards parent auth only to same-origin submodules.
 func submoduleAuthFor(logf func(string, ...any), parentURL, submoduleURL string, parentAuth transport.AuthMethod) transport.AuthMethod {
 	if parentAuth == nil {
 		return nil
 	}
-	if SameHost(parentURL, submoduleURL) {
+	if sameOrigin(parentURL, submoduleURL) {
 		return parentAuth
 	}
-	logf("  ⚠ Not forwarding auth to submodule (different host: %s)", extractHost(submoduleURL))
+	logf("  ⚠ Not forwarding auth to submodule (different origin, host: %s)", extractHost(submoduleURL))
 	return nil
 }
 
