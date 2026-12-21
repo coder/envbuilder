@@ -152,7 +152,7 @@ func CloneRepo(ctx context.Context, logf func(string, ...any), opts CloneRepoOpt
 		if err != nil {
 			return !alreadyCloned, fmt.Errorf("get worktree: %w", err)
 		}
-		if err := initSubmodules(ctx, logf, repo, w, opts.RepoURL, opts.RepoAuth, opts, 1); err != nil {
+		if err := initSubmodules(ctx, logf, w, parsed.Cleaned, opts.RepoAuth, opts, 1); err != nil {
 			return !alreadyCloned, fmt.Errorf("init submodules: %w", err)
 		}
 	}
@@ -561,12 +561,12 @@ func ResolveSubmoduleURL(parentURL, submoduleURL string) (string, error) {
 	return parentEP.String(), nil
 }
 
-// initSubmodules recursively initializes and updates the submodules of repo.
+// initSubmodules recursively initializes and updates the worktree's submodules.
 // currentDepth tracks the current recursion level, starting at 1. parentAuth
 // is the auth that was actually used to fetch the current parent. It must be
 // the auth for this level, not the root auth, so that a credential withheld
 // at any point in the chain stays withheld for every level below it.
-func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Repository, parentWorktree *git.Worktree, parentURL string, parentAuth transport.AuthMethod, opts CloneRepoOptions, currentDepth int) error {
+func initSubmodules(ctx context.Context, logf func(string, ...any), parentWorktree *git.Worktree, parentURL string, parentAuth transport.AuthMethod, opts CloneRepoOptions, currentDepth int) error {
 	if currentDepth > opts.SubmoduleDepth {
 		logf("⚠ Skipping nested submodules: max depth %d reached", opts.SubmoduleDepth)
 		return nil
@@ -585,14 +585,9 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 
 	logf("Found %d submodule(s)", len(subs))
 
-	// Get the parent repository URL for resolving relative submodule URLs
-	effectiveParentURL := parentURL
-	if cfg, cfgErr := repo.Config(); cfgErr == nil {
-		if origin, ok := cfg.Remotes["origin"]; ok && len(origin.URLs) > 0 {
-			effectiveParentURL = origin.URLs[0]
-		}
-	}
-	logf("Parent repository URL: %s", RedactURL(effectiveParentURL))
+	// Use the URL paired with parentAuth. A reused checkout's stored origin
+	// may still point to a previous URL.
+	logf("Parent repository URL: %s", RedactURL(parentURL))
 
 	var warnings int
 	for _, sub := range subs {
@@ -615,13 +610,13 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 		logf("  Expected commit: %s", subStatus.Expected)
 
 		// Resolve the submodule URL
-		resolvedURL, err := ResolveSubmoduleURL(effectiveParentURL, subConfig.URL)
+		resolvedURL, err := ResolveSubmoduleURL(parentURL, subConfig.URL)
 		if err != nil {
 			return fmt.Errorf("resolve submodule URL for %q: %w", subConfig.Name, err)
 		}
 		logf("  Resolved URL: %s", RedactURL(resolvedURL))
 
-		submoduleAuth := submoduleAuthFor(logf, effectiveParentURL, resolvedURL, parentAuth)
+		submoduleAuth := submoduleAuthFor(logf, parentURL, resolvedURL, parentAuth)
 
 		// Clone the submodule manually
 		if err := cloneSubmodule(ctx, logf, parentWorktree, subConfig, subStatus.Expected, resolvedURL, submoduleAuth, opts); err != nil {
@@ -637,7 +632,7 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 		if currentDepth >= opts.SubmoduleDepth {
 			continue
 		}
-		subRepo, subWorktree, err := openSubmoduleRepo(parentWorktree, subConfig.Path)
+		_, subWorktree, err := openSubmoduleRepo(parentWorktree, subConfig.Path)
 		if err != nil {
 			logf("  ⚠ Could not open submodule repository %s for nested traversal: %v", subConfig.Name, err)
 			warnings++
@@ -653,7 +648,7 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 			continue
 		}
 		logf("  Found %d nested submodule(s) in %s", len(nestedSubs), subConfig.Name)
-		if err := initSubmodules(ctx, logf, subRepo, subWorktree, resolvedURL, submoduleAuth, opts, currentDepth+1); err != nil {
+		if err := initSubmodules(ctx, logf, subWorktree, resolvedURL, submoduleAuth, opts, currentDepth+1); err != nil {
 			return fmt.Errorf("init nested submodules in %q: %w", subConfig.Name, err)
 		}
 	}
@@ -748,7 +743,7 @@ func cloneSubmodule(ctx context.Context, logf func(string, ...any), parentWorktr
 		if err != nil {
 			return fmt.Errorf("open existing submodule: %w", err)
 		}
-		return checkoutSubmoduleCommit(ctx, logf, subRepo, expectedHash, submoduleAuth, opts)
+		return checkoutSubmoduleCommit(ctx, logf, subRepo, expectedHash, resolvedURL, submoduleAuth, opts)
 	}
 
 	// Clone the submodule
@@ -787,20 +782,20 @@ func cloneSubmodule(ctx context.Context, logf func(string, ...any), parentWorktr
 		return fmt.Errorf("clone submodule repository: %w", err)
 	}
 
-	return checkoutSubmoduleCommit(ctx, logf, subRepo, expectedHash, submoduleAuth, opts)
+	return checkoutSubmoduleCommit(ctx, logf, subRepo, expectedHash, resolvedURL, submoduleAuth, opts)
 }
 
 // checkoutSubmoduleCommit ensures expectedHash is present in subRepo,
 // fetching it from the remote if it is not already there, and then checks
 // it out into the submodule's worktree.
-func checkoutSubmoduleCommit(ctx context.Context, logf func(string, ...any), subRepo *git.Repository, expectedHash plumbing.Hash, submoduleAuth transport.AuthMethod, opts CloneRepoOptions) error {
+func checkoutSubmoduleCommit(ctx context.Context, logf func(string, ...any), subRepo *git.Repository, expectedHash plumbing.Hash, resolvedURL string, submoduleAuth transport.AuthMethod, opts CloneRepoOptions) error {
 	// Verify the commit exists
 	logf("  Verifying commit exists: %s", expectedHash)
 	if _, err := subRepo.CommitObject(expectedHash); err != nil {
 		// Commit not found, try fetching with the specific hash
 		logf("  Commit not found, attempting to fetch it directly...")
 		fetchErr := subRepo.FetchContext(ctx, &git.FetchOptions{
-			RemoteName: "origin",
+			RemoteURL: resolvedURL,
 			RefSpecs: []config.RefSpec{
 				config.RefSpec("+" + expectedHash.String() + ":" + expectedHash.String()),
 			},
@@ -814,7 +809,7 @@ func checkoutSubmoduleCommit(ctx context.Context, logf func(string, ...any), sub
 			// If that fails, try fetching all refs
 			logf("  Direct fetch failed (%v), fetching all refs...", fetchErr)
 			fetchAllErr := subRepo.FetchContext(ctx, &git.FetchOptions{
-				RemoteName:      "origin",
+				RemoteURL:       resolvedURL,
 				Auth:            submoduleAuth,
 				Progress:        opts.Progress,
 				InsecureSkipTLS: opts.Insecure,

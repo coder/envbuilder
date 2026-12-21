@@ -22,6 +22,7 @@ import (
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/memfs"
 	"github.com/go-git/go-billy/v5/osfs"
+	gogit "github.com/go-git/go-git/v5"
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
 	"github.com/stretchr/testify/require"
@@ -1034,6 +1035,67 @@ func writeTestPrivateKey(t *testing.T) string {
 
 func base64EncodeTestPrivateKey() string {
 	return base64.StdEncoding.EncodeToString([]byte(testKey))
+}
+
+func TestCloneRepoSubmoduleURLChange(t *testing.T) {
+	t.Parallel()
+
+	subFS := memfs.New()
+	sub := gittest.NewRepo(t, subFS, gittest.Commit(t, "file", "first", "initial"))
+	head, err := sub.Head()
+	require.NoError(t, err)
+	oldHandler := gittest.NewServer(subFS)
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("unexpected auth on the original submodule server")
+		}
+		oldHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(old.Close)
+
+	parentFS := memfs.New()
+	gittest.NewRepo(t, parentFS, gittest.CommitSubmodule(t, "sub", old.URL, head.Hash()))
+	mux := http.NewServeMux()
+	mux.Handle("/", gittest.NewServer(parentFS))
+	mux.Handle("/sub/", http.StripPrefix("/sub", gittest.NewServer(subFS)))
+	parent := httptest.NewServer(mwtest.BasicAuthMW("parent", "pass")(mux))
+	t.Cleanup(parent.Close)
+
+	dir := t.TempDir()
+	opts := git.CloneRepoOptions{
+		Storage:        osfs.New(dir),
+		Path:           "workspace",
+		RepoURL:        parent.URL,
+		RepoAuth:       &githttp.BasicAuth{Username: "parent", Password: "pass"},
+		SubmoduleDepth: 2,
+	}
+	_, err = git.CloneRepo(t.Context(), t.Logf, opts)
+	require.NoError(t, err)
+
+	// The next checkout points to a new URL and a commit missing locally.
+	nestedFS := memfs.New()
+	nested := gittest.NewRepo(t, nestedFS, gittest.Commit(t, "file", "nested", "initial"))
+	nestedHead, err := nested.Head()
+	require.NoError(t, err)
+	mux.Handle("/nested/", http.StripPrefix("/nested", gittest.NewServer(nestedFS)))
+	gittest.CommitSubmodule(t, "nested", "../nested", nestedHead.Hash())(subFS, sub)
+	head, err = sub.Head()
+	require.NoError(t, err)
+	workspace := filepath.Join(dir, opts.Path)
+	local, err := gogit.PlainOpen(workspace)
+	require.NoError(t, err)
+	idx, err := local.Storer.Index()
+	require.NoError(t, err)
+	link, err := idx.Entry("sub")
+	require.NoError(t, err)
+	link.Hash = head.Hash()
+	require.NoError(t, local.Storer.SetIndex(idx))
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, ".gitmodules"), []byte("[submodule \"sub\"]\npath = sub\nurl = ./sub\n"), 0o644))
+
+	cloned, err := git.CloneRepo(t.Context(), t.Logf, opts)
+	require.NoError(t, err)
+	require.False(t, cloned)
+	require.FileExists(t, filepath.Join(workspace, "sub", "nested", "file"))
 }
 
 // TestCloneRepoSubmoduleOriginAuth checks the Authorization header sent to submodules.
