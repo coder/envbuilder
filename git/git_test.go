@@ -22,6 +22,7 @@ import (
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/memfs"
 	"github.com/go-git/go-billy/v5/osfs"
+	gogit "github.com/go-git/go-git/v5"
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 	gitssh "github.com/go-git/go-git/v5/plumbing/transport/ssh"
 	"github.com/stretchr/testify/require"
@@ -1036,11 +1037,69 @@ func base64EncodeTestPrivateKey() string {
 	return base64.StdEncoding.EncodeToString([]byte(testKey))
 }
 
-// TestCloneRepoSubmoduleHostAuth verifies that parent repository credentials
-// are forwarded to a submodule only when the submodule resides on the same
-// host as the parent. The submodule server records every request that arrived
-// with an Authorization header.
-func TestCloneRepoSubmoduleHostAuth(t *testing.T) {
+func TestCloneRepoSubmoduleURLChange(t *testing.T) {
+	t.Parallel()
+
+	subFS := memfs.New()
+	sub := gittest.NewRepo(t, subFS, gittest.Commit(t, "file", "first", "initial"))
+	head, err := sub.Head()
+	require.NoError(t, err)
+	oldHandler := gittest.NewServer(subFS)
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("unexpected auth on the original submodule server")
+		}
+		oldHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(old.Close)
+
+	parentFS := memfs.New()
+	gittest.NewRepo(t, parentFS, gittest.CommitSubmodule(t, "sub", old.URL, head.Hash()))
+	mux := http.NewServeMux()
+	mux.Handle("/", gittest.NewServer(parentFS))
+	mux.Handle("/sub/", http.StripPrefix("/sub", gittest.NewServer(subFS)))
+	parent := httptest.NewServer(mwtest.BasicAuthMW("parent", "pass")(mux))
+	t.Cleanup(parent.Close)
+
+	dir := t.TempDir()
+	opts := git.CloneRepoOptions{
+		Storage:        osfs.New(dir),
+		Path:           "workspace",
+		RepoURL:        parent.URL,
+		RepoAuth:       &githttp.BasicAuth{Username: "parent", Password: "pass"},
+		SubmoduleDepth: 2,
+	}
+	_, err = git.CloneRepo(t.Context(), t.Logf, opts)
+	require.NoError(t, err)
+
+	// The next checkout points to a new URL and a commit missing locally.
+	nestedFS := memfs.New()
+	nested := gittest.NewRepo(t, nestedFS, gittest.Commit(t, "file", "nested", "initial"))
+	nestedHead, err := nested.Head()
+	require.NoError(t, err)
+	mux.Handle("/nested/", http.StripPrefix("/nested", gittest.NewServer(nestedFS)))
+	gittest.CommitSubmodule(t, "nested", "../nested", nestedHead.Hash())(subFS, sub)
+	head, err = sub.Head()
+	require.NoError(t, err)
+	workspace := filepath.Join(dir, opts.Path)
+	local, err := gogit.PlainOpen(workspace)
+	require.NoError(t, err)
+	idx, err := local.Storer.Index()
+	require.NoError(t, err)
+	link, err := idx.Entry("sub")
+	require.NoError(t, err)
+	link.Hash = head.Hash()
+	require.NoError(t, local.Storer.SetIndex(idx))
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, ".gitmodules"), []byte("[submodule \"sub\"]\npath = sub\nurl = ./sub\n"), 0o644))
+
+	cloned, err := git.CloneRepo(t.Context(), t.Logf, opts)
+	require.NoError(t, err)
+	require.False(t, cloned)
+	require.FileExists(t, filepath.Join(workspace, "sub", "nested", "file"))
+}
+
+// TestCloneRepoSubmoduleOriginAuth checks the Authorization header sent to submodules.
+func TestCloneRepoSubmoduleOriginAuth(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -1049,25 +1108,24 @@ func TestCloneRepoSubmoduleHostAuth(t *testing.T) {
 	)
 
 	cases := []struct {
-		name          string
-		rewriteSubURL func(string) string
-		wantAuthSeen  bool
+		name         string
+		subURL       func(parent, separate string) string
+		wantAuthSeen bool
 	}{
 		{
-			name:          "SameHostForwardsAuth",
-			rewriteSubURL: func(u string) string { return u },
-			wantAuthSeen:  true,
+			name:         "RelativeURLForwardsAuth",
+			subURL:       func(_, _ string) string { return "./sub" },
+			wantAuthSeen: true,
 		},
 		{
 			name: "CrossHostWithholdsAuth",
-			rewriteSubURL: func(u string) string {
-				// 127.0.0.1 and localhost both resolve to the loopback
-				// interface, so the submodule server is still reachable,
-				// but SameHost compares the hostname strings and reports
-				// a mismatch.
-				return strings.Replace(u, "127.0.0.1", "localhost", 1)
+			subURL: func(parent, _ string) string {
+				return strings.Replace(parent, "127.0.0.1", "localhost", 1) + "/sub"
 			},
-			wantAuthSeen: false,
+		},
+		{
+			name:   "DifferentPortWithholdsAuth",
+			subURL: func(_, separate string) string { return separate },
 		},
 	}
 
@@ -1103,22 +1161,21 @@ func TestCloneRepoSubmoduleHostAuth(t *testing.T) {
 					next.ServeHTTP(w, r)
 				})
 			}
-			subSrv := httptest.NewServer(observer(gittest.NewServer(subFS)))
+			subHandler := observer(gittest.NewServer(subFS))
+			subSrv := httptest.NewServer(subHandler)
 			t.Cleanup(subSrv.Close)
 
-			// Build the parent repository pointing to the submodule. The
-			// .gitmodules URL may be munged to use a different hostname,
-			// which is what the cross-host case exercises.
-			subURLInGitmodules := tc.rewriteSubURL(subSrv.URL)
+			mux := http.NewServeMux()
+			mux.Handle("/sub/", http.StripPrefix("/sub", subHandler))
+			parentSrv := httptest.NewServer(mux)
+			t.Cleanup(parentSrv.Close)
+			subURLInGitmodules := tc.subURL(parentSrv.URL, subSrv.URL)
 			parentFS := memfs.New()
 			_ = gittest.NewRepo(t, parentFS,
 				gittest.Commit(t, "README.md", "parent readme", "parent init"),
 				gittest.CommitSubmodule(t, "submod", subURLInGitmodules, subHash),
 			)
-			parentSrv := httptest.NewServer(
-				mwtest.BasicAuthMW(parentUser, parentPass)(gittest.NewServer(parentFS)),
-			)
-			t.Cleanup(parentSrv.Close)
+			mux.Handle("/", mwtest.BasicAuthMW(parentUser, parentPass)(gittest.NewServer(parentFS)))
 
 			// Clone the parent with credentials and submodule recursion enabled.
 			clientFS := memfs.New()
@@ -1138,7 +1195,7 @@ func TestCloneRepoSubmoduleHostAuth(t *testing.T) {
 			got := authSeen
 			authMu.Unlock()
 			require.Equal(t, tc.wantAuthSeen, got,
-				"submodule server saw Authorization header (cross-host should withhold, same-host should forward)")
+				"unexpected Authorization header presence on submodule requests")
 		})
 	}
 }

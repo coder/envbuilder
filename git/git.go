@@ -152,7 +152,7 @@ func CloneRepo(ctx context.Context, logf func(string, ...any), opts CloneRepoOpt
 		if err != nil {
 			return !alreadyCloned, fmt.Errorf("get worktree: %w", err)
 		}
-		if err := initSubmodules(ctx, logf, repo, w, opts.RepoURL, opts.RepoAuth, opts, 1); err != nil {
+		if err := initSubmodules(ctx, logf, w, parsed.Cleaned, opts.RepoAuth, opts, 1); err != nil {
 			return !alreadyCloned, fmt.Errorf("init submodules: %w", err)
 		}
 	}
@@ -460,10 +460,7 @@ func extractHost(u string) string {
 	return strings.ToLower(ep.Host)
 }
 
-// SameHost checks if two URLs point to the same host.
-// Used to determine if credentials should be forwarded to submodules.
-// The comparison is hostname-only. Port is ignored as a simplification;
-// submodules on the same host at different ports are uncommon.
+// SameHost compares hostnames only, ignoring scheme and port.
 func SameHost(url1, url2 string) bool {
 	host1 := extractHost(url1)
 	host2 := extractHost(url2)
@@ -529,7 +526,7 @@ func ResolveSubmoduleURL(parentURL, submoduleURL string) (string, error) {
 
 	// Credentials embedded in the parent URL must not leak into resolved
 	// submodule URLs. They should flow only through CloneRepoOptions.RepoAuth,
-	// which is gated by SameHost. For ssh:// endpoints the user portion is
+	// which is gated by sameOrigin. For ssh:// endpoints the user portion is
 	// the SSH login name rather than a credential, so it is preserved.
 	parentEP.Password = ""
 	if !strings.EqualFold(parentEP.Protocol, "ssh") {
@@ -564,12 +561,12 @@ func ResolveSubmoduleURL(parentURL, submoduleURL string) (string, error) {
 	return parentEP.String(), nil
 }
 
-// initSubmodules recursively initializes and updates the submodules of repo.
+// initSubmodules recursively initializes and updates the worktree's submodules.
 // currentDepth tracks the current recursion level, starting at 1. parentAuth
 // is the auth that was actually used to fetch the current parent. It must be
 // the auth for this level, not the root auth, so that a credential withheld
 // at any point in the chain stays withheld for every level below it.
-func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Repository, parentWorktree *git.Worktree, parentURL string, parentAuth transport.AuthMethod, opts CloneRepoOptions, currentDepth int) error {
+func initSubmodules(ctx context.Context, logf func(string, ...any), parentWorktree *git.Worktree, parentURL string, parentAuth transport.AuthMethod, opts CloneRepoOptions, currentDepth int) error {
 	if currentDepth > opts.SubmoduleDepth {
 		logf("⚠ Skipping nested submodules: max depth %d reached", opts.SubmoduleDepth)
 		return nil
@@ -588,14 +585,9 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 
 	logf("Found %d submodule(s)", len(subs))
 
-	// Get the parent repository URL for resolving relative submodule URLs
-	effectiveParentURL := parentURL
-	if cfg, cfgErr := repo.Config(); cfgErr == nil {
-		if origin, ok := cfg.Remotes["origin"]; ok && len(origin.URLs) > 0 {
-			effectiveParentURL = origin.URLs[0]
-		}
-	}
-	logf("Parent repository URL: %s", RedactURL(effectiveParentURL))
+	// Use the URL paired with parentAuth. A reused checkout's stored origin
+	// may still point to a previous URL.
+	logf("Parent repository URL: %s", RedactURL(parentURL))
 
 	var warnings int
 	for _, sub := range subs {
@@ -618,13 +610,13 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 		logf("  Expected commit: %s", subStatus.Expected)
 
 		// Resolve the submodule URL
-		resolvedURL, err := ResolveSubmoduleURL(effectiveParentURL, subConfig.URL)
+		resolvedURL, err := ResolveSubmoduleURL(parentURL, subConfig.URL)
 		if err != nil {
 			return fmt.Errorf("resolve submodule URL for %q: %w", subConfig.Name, err)
 		}
 		logf("  Resolved URL: %s", RedactURL(resolvedURL))
 
-		submoduleAuth := submoduleAuthFor(logf, effectiveParentURL, resolvedURL, parentAuth)
+		submoduleAuth := submoduleAuthFor(logf, parentURL, resolvedURL, parentAuth)
 
 		// Clone the submodule manually
 		if err := cloneSubmodule(ctx, logf, parentWorktree, subConfig, subStatus.Expected, resolvedURL, submoduleAuth, opts); err != nil {
@@ -640,7 +632,7 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 		if currentDepth >= opts.SubmoduleDepth {
 			continue
 		}
-		subRepo, subWorktree, err := openSubmoduleRepo(parentWorktree, subConfig.Path)
+		_, subWorktree, err := openSubmoduleRepo(parentWorktree, subConfig.Path)
 		if err != nil {
 			logf("  ⚠ Could not open submodule repository %s for nested traversal: %v", subConfig.Name, err)
 			warnings++
@@ -656,7 +648,7 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 			continue
 		}
 		logf("  Found %d nested submodule(s) in %s", len(nestedSubs), subConfig.Name)
-		if err := initSubmodules(ctx, logf, subRepo, subWorktree, resolvedURL, submoduleAuth, opts, currentDepth+1); err != nil {
+		if err := initSubmodules(ctx, logf, subWorktree, resolvedURL, submoduleAuth, opts, currentDepth+1); err != nil {
 			return fmt.Errorf("init nested submodules in %q: %w", subConfig.Name, err)
 		}
 	}
@@ -669,25 +661,43 @@ func initSubmodules(ctx context.Context, logf func(string, ...any), repo *git.Re
 	return nil
 }
 
-// submoduleAuthFor returns the auth to use when fetching a submodule. It
-// returns parentAuth if the submodule shares the parent's host, and nil
-// otherwise. A warning is logged when parent auth is set but withheld
-// because the hosts differ.
-//
-// The check is host-only and does not compare transport protocols. If
-// the parent uses SSH auth and a submodule on the same host uses HTTPS,
-// the SSH auth is forwarded and go-git rejects it at the transport
-// layer. This is intentional: returning nil here would silently skip
-// auth for a submodule that legitimately needs it under a different
-// protocol.
+func effectivePort(ep *transport.Endpoint) int {
+	if ep.Port != 0 {
+		return ep.Port
+	}
+	switch strings.ToLower(ep.Protocol) {
+	case "http":
+		return 80
+	case "https":
+		return 443
+	case "ssh":
+		return 22
+	case "git":
+		return 9418
+	default:
+		return 0
+	}
+}
+
+func sameOrigin(parentURL, submoduleURL string) bool {
+	parent, err := transport.NewEndpoint(parentURL)
+	if err != nil || parent.Host == "" {
+		return false
+	}
+	sub, err := transport.NewEndpoint(submoduleURL)
+	return err == nil && strings.EqualFold(parent.Protocol, sub.Protocol) &&
+		strings.EqualFold(parent.Host, sub.Host) && effectivePort(parent) == effectivePort(sub)
+}
+
+// submoduleAuthFor forwards parent auth only to same-origin submodules.
 func submoduleAuthFor(logf func(string, ...any), parentURL, submoduleURL string, parentAuth transport.AuthMethod) transport.AuthMethod {
 	if parentAuth == nil {
 		return nil
 	}
-	if SameHost(parentURL, submoduleURL) {
+	if sameOrigin(parentURL, submoduleURL) {
 		return parentAuth
 	}
-	logf("  ⚠ Not forwarding auth to submodule (different host: %s)", extractHost(submoduleURL))
+	logf("  ⚠ Not forwarding auth to submodule (different origin, host: %s)", extractHost(submoduleURL))
 	return nil
 }
 
@@ -733,7 +743,7 @@ func cloneSubmodule(ctx context.Context, logf func(string, ...any), parentWorktr
 		if err != nil {
 			return fmt.Errorf("open existing submodule: %w", err)
 		}
-		return checkoutSubmoduleCommit(ctx, logf, subRepo, expectedHash, submoduleAuth, opts)
+		return checkoutSubmoduleCommit(ctx, logf, subRepo, expectedHash, resolvedURL, submoduleAuth, opts)
 	}
 
 	// Clone the submodule
@@ -772,20 +782,20 @@ func cloneSubmodule(ctx context.Context, logf func(string, ...any), parentWorktr
 		return fmt.Errorf("clone submodule repository: %w", err)
 	}
 
-	return checkoutSubmoduleCommit(ctx, logf, subRepo, expectedHash, submoduleAuth, opts)
+	return checkoutSubmoduleCommit(ctx, logf, subRepo, expectedHash, resolvedURL, submoduleAuth, opts)
 }
 
 // checkoutSubmoduleCommit ensures expectedHash is present in subRepo,
 // fetching it from the remote if it is not already there, and then checks
 // it out into the submodule's worktree.
-func checkoutSubmoduleCommit(ctx context.Context, logf func(string, ...any), subRepo *git.Repository, expectedHash plumbing.Hash, submoduleAuth transport.AuthMethod, opts CloneRepoOptions) error {
+func checkoutSubmoduleCommit(ctx context.Context, logf func(string, ...any), subRepo *git.Repository, expectedHash plumbing.Hash, resolvedURL string, submoduleAuth transport.AuthMethod, opts CloneRepoOptions) error {
 	// Verify the commit exists
 	logf("  Verifying commit exists: %s", expectedHash)
 	if _, err := subRepo.CommitObject(expectedHash); err != nil {
 		// Commit not found, try fetching with the specific hash
 		logf("  Commit not found, attempting to fetch it directly...")
 		fetchErr := subRepo.FetchContext(ctx, &git.FetchOptions{
-			RemoteName: "origin",
+			RemoteURL: resolvedURL,
 			RefSpecs: []config.RefSpec{
 				config.RefSpec("+" + expectedHash.String() + ":" + expectedHash.String()),
 			},
@@ -799,7 +809,7 @@ func checkoutSubmoduleCommit(ctx context.Context, logf func(string, ...any), sub
 			// If that fails, try fetching all refs
 			logf("  Direct fetch failed (%v), fetching all refs...", fetchErr)
 			fetchAllErr := subRepo.FetchContext(ctx, &git.FetchOptions{
-				RemoteName:      "origin",
+				RemoteURL:       resolvedURL,
 				Auth:            submoduleAuth,
 				Progress:        opts.Progress,
 				InsecureSkipTLS: opts.Insecure,
